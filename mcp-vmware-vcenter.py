@@ -417,6 +417,30 @@ class ListVmsInput(BaseModel):
     offset: int = Field(default=0, ge=0, description="Number of VMs to skip (pagination)")
 
 
+class ListFolderInput(BaseModel):
+    """Input for listing the content of an inventory folder."""
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
+
+    folder: str = Field(
+        ...,
+        description=(
+            "Folder managed object ID (e.g. 'group-v123'), full path as shown in "
+            "vmware_get_vm placement.folder (e.g. 'Cloud-VSHosting/horizon.notino.com/App Pools/pool01') "
+            "or a folder name if it is unique"
+        ),
+        min_length=1
+    )
+    recursive: bool = Field(
+        default=False,
+        description="Also list VMs and folders in all subfolders"
+    )
+    include_disks: bool = Field(
+        default=False,
+        description="Include virtual disks (label, capacity, file) and guest disk usage for each VM"
+    )
+    limit: int = Field(default=500, ge=1, le=5000, description="Maximum number of VMs to return")
+
+
 class VmRefInput(BaseModel):
     """Input identifying a single virtual machine."""
     model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
@@ -694,6 +718,202 @@ async def list_vms(params: ListVmsInput) -> str:
                 "total": len(rows),
                 "count": len(page),
                 "offset": params.offset,
+                "vms": page,
+            }
+        return _to_json(await _run(work))
+    except Exception as e:
+        return _error(e)
+
+
+def _folder_paths(si: vim.ServiceInstance) -> dict:
+    """Map folder moId -> (folder, path, parent moId) using two bulk property queries.
+
+    Paths match _folder_path(): the hidden top-level datacenter folders ('vm', 'host',
+    'datastore', 'network') are shown as the datacenter name itself.
+    """
+    datacenters = {obj._moId: props for obj, props in _collect(si, vim.Datacenter, ["name", "parent"])}
+    folders = {obj._moId: (obj, props) for obj, props in _collect(si, vim.Folder, ["name", "parent"])}
+    cache: dict = {}
+
+    def path_of(moid: str) -> str:
+        if moid in cache:
+            return cache[moid]
+        obj, props = folders[moid]
+        parent = props.get("parent")
+        if parent is None:
+            path = ""  # root folder
+        elif isinstance(parent, vim.Datacenter):
+            path = datacenters.get(parent._moId, {}).get("name", parent._moId)
+        elif isinstance(parent, vim.Folder) and parent._moId in folders:
+            base = path_of(parent._moId)
+            path = f"{base}/{props.get('name')}" if base else props.get("name")
+        else:
+            path = props.get("name")
+        cache[moid] = path
+        return path
+
+    result = {}
+    for moid, (obj, props) in folders.items():
+        parent = props.get("parent")
+        result[moid] = {
+            "obj": obj,
+            "name": props.get("name"),
+            "path": path_of(moid),
+            "parent": parent._moId if isinstance(parent, vim.Folder) else None,
+            "top_level": isinstance(parent, vim.Datacenter),
+        }
+    return result
+
+
+def _resolve_folder(folders: dict, ref: str) -> str:
+    """Resolve a folder reference (moId, full path or unique name) to its moId."""
+    if ref in folders:
+        return ref
+    wanted = ref.strip("/").lower()
+    by_path = [m for m, f in folders.items() if (f["path"] or "").lower() == wanted]
+    # A top-level 'vm' folder and the datacenter share a path; prefer the VM folder.
+    if len(by_path) > 1:
+        vm_folders = [m for m in by_path if isinstance(folders[m]["obj"], vim.Folder)
+                      and "VirtualMachine" in (folders[m]["obj"].childType or [])]
+        by_path = vm_folders or by_path
+    if len(by_path) == 1:
+        return by_path[0]
+    by_name = [m for m, f in folders.items()
+               if not f["top_level"] and (f["name"] or "").lower() == wanted]
+    if len(by_name) == 1:
+        return by_name[0]
+    candidates = by_path or by_name
+    if candidates:
+        listing = "; ".join(f"{m} = {folders[m]['path']}" for m in candidates)
+        raise ValueError(f"Folder '{ref}' is ambiguous: {listing}. Use the ID or full path.")
+    raise ValueError(f"Folder '{ref}' not found.")
+
+
+def _vm_disks(vm: vim.VirtualMachine) -> List[dict]:
+    disks = []
+    for device in (vm.config.hardware.device if vm.config else []) or []:
+        if isinstance(device, vim.vm.device.VirtualDisk):
+            backing = device.backing
+            disks.append({
+                "label": device.deviceInfo.label if device.deviceInfo else None,
+                "capacity_gb": _gb(device.capacityInBytes),
+                "file": getattr(backing, "fileName", None),
+                "thin_provisioned": getattr(backing, "thinProvisioned", None),
+            })
+    return disks
+
+
+@mcp.tool(
+    name="vmware_list_folder",
+    annotations={
+        "title": "List Folder Content",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True
+    }
+)
+async def list_folder(params: ListFolderInput) -> str:
+    """List subfolders and virtual machines in an inventory folder.
+
+    Args:
+        params (ListFolderInput): Parameters containing:
+            - folder (str): Folder ID, full path or unique folder name
+            - recursive (bool): Include content of all subfolders (default False)
+            - include_disks (bool): Add virtual disks and guest disk usage per VM
+            - limit (int): Maximum number of VMs to return
+
+    Returns:
+        str: JSON with the resolved folder (id, path), its subfolders (id, name, path)
+             and VMs (id, name, folder path, power state, guest OS, CPU, memory, IP,
+             hostname, host, cluster, template flag, optionally disks).
+    """
+    try:
+        def work(si):
+            folders = _folder_paths(si)
+            root_id = _resolve_folder(folders, params.folder)
+
+            # Collect the folder itself plus (optionally) all descendants.
+            children: dict = {}
+            for moid, f in folders.items():
+                if f["parent"]:
+                    children.setdefault(f["parent"], []).append(moid)
+            scope = {root_id}
+            subfolders = list(children.get(root_id, []))
+            if params.recursive:
+                stack = list(subfolders)
+                subfolders = []
+                while stack:
+                    moid = stack.pop()
+                    subfolders.append(moid)
+                    stack.extend(children.get(moid, []))
+            scope.update(subfolders if params.recursive else [])
+
+            hosts = {
+                obj._moId: props for obj, props in _collect(si, vim.HostSystem, ["name", "parent"])
+            }
+            vm_props = [
+                "name", "parent",
+                "runtime.powerState", "runtime.host",
+                "config.template", "config.guestFullName",
+                "summary.config.numCpu", "summary.config.memorySizeMB",
+                "guest.ipAddress", "guest.hostName",
+            ]
+            if params.include_disks:
+                vm_props.append("guest.disk")
+            rows = []
+            for obj, props in _collect(si, vim.VirtualMachine, vm_props):
+                parent = props.get("parent")
+                if parent is None or parent._moId not in scope:
+                    continue
+                host_ref = props.get("runtime.host")
+                host_props = hosts.get(host_ref._moId, {}) if host_ref else {}
+                row = {
+                    "id": obj._moId,
+                    "name": props.get("name"),
+                    "folder": folders[parent._moId]["path"],
+                    "power_state": str(props.get("runtime.powerState")),
+                    "template": bool(props.get("config.template")),
+                    "guest_os": props.get("config.guestFullName"),
+                    "cpu": props.get("summary.config.numCpu"),
+                    "memory_mb": props.get("summary.config.memorySizeMB"),
+                    "ip_address": props.get("guest.ipAddress"),
+                    "guest_hostname": props.get("guest.hostName"),
+                    "host": host_props.get("name"),
+                    "cluster": _cluster_name(host_props.get("parent")),
+                }
+                if params.include_disks:
+                    row["_obj"] = obj
+                    row["guest_disks"] = [
+                        {
+                            "path": d.diskPath,
+                            "capacity_gb": _gb(d.capacity),
+                            "free_gb": _gb(d.freeSpace),
+                        }
+                        for d in props.get("guest.disk") or []
+                    ]
+                rows.append(row)
+
+            rows.sort(key=lambda r: ((r["folder"] or "").lower(), (r["name"] or "").lower()))
+            page = rows[:params.limit]
+            for row in page:
+                obj = row.pop("_obj", None)
+                if obj is not None:
+                    row["disks"] = _vm_disks(obj)
+            for row in rows[params.limit:]:
+                row.pop("_obj", None)
+
+            return {
+                "success": True,
+                "folder": {"id": root_id, "path": folders[root_id]["path"]},
+                "recursive": params.recursive,
+                "subfolders": sorted(
+                    ({"id": m, "name": folders[m]["name"], "path": folders[m]["path"]}
+                     for m in subfolders),
+                    key=lambda f: (f["path"] or "").lower(),
+                ),
+                "total_vms": len(rows),
+                "count": len(page),
                 "vms": page,
             }
         return _to_json(await _run(work))

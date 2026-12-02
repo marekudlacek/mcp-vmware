@@ -26,6 +26,9 @@ Show the connected vCenter/ESXi product, version, build, session user, datacente
 #### `vmware_list_vms`
 List VMs. Filter by `search` (matches VM name, guest hostname and IP), `power_state`, `host`, `cluster` and `include_templates`. Supports `limit` / `offset` pagination.
 
+#### `vmware_list_folder`
+Content of an inventory folder: its subfolders and VMs. The folder is given by managed object ID (`group-v123`), full path as shown in `vmware_get_vm` (`Datacenter/folder/subfolder`) or a unique folder name. `recursive` includes all subfolders; `include_disks` adds virtual disks (label, capacity, file) and guest disk usage for each VM.
+
 #### `vmware_get_vm`
 Full detail of one VM by name or managed object ID (`vm-1234`): CPU, memory, disks with datastores, NICs with networks and MACs, guest OS, hostname, IP addresses, guest disk usage, VMware Tools status, host, cluster, folder, resource pool, uptime and snapshot summary.
 
